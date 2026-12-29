@@ -151,7 +151,8 @@ def test_without_past_papers_exam_still_returns_a_pdf_structured_from_the_notes(
                                                              filetype="pdf"))
     assert "Section A: Light reactions" in text and "Section B: Glucose production" in text
     assert "Total marks: 13" in text and "Time allowed" not in text
-    assert "topics of your course notes" in text and "Points ..." not in text
+    # A font-dependent line break can fall inside the sentence.
+    assert "topics of your course notes" in " ".join(text.split()) and "Points ..." not in text
 
 
 def test_notes_structure_without_marks_is_retried(exam_llm):

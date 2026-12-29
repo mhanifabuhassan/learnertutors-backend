@@ -107,7 +107,8 @@ def test_markup_characters_and_formula_symbols_are_rendered_literally():
                    formulas=[{"expression": "a < b & c > d", "meaning": "x² + y₂ ≤ √2"}])
     text = all_text(pdf_doc(render_study_sheet(tricky, SOURCES)))
     assert "Rates & <Ratios>" in text and "a < b & c > d" in text
-    assert "y2" in text and "≤" in text
+    # DejaVu preserves a Unicode subscript. Other fonts use a lowered digit.
+    assert ("y₂" in text or "y2" in text) and "≤" in text
 
 
 @pytest.mark.parametrize("count,expected", [(0, "course materials"), (10, "and 2 more documents")])
