@@ -573,8 +573,9 @@ def test_two_documents_share_the_global_vision_limit(configure, monkeypatch):
         return json.dumps(UNDERSTANDING)
 
     monkeypatch.setattr(llm, "describe_image", slow)
-    threads = [threading.Thread(target=image_descriptions.analyse_entries,
-                                args=(f"doc{n}", entries(5), lambda image_id: png()), kwargs={"previous": {}})
+    from contextvars import copy_context
+    threads = [threading.Thread(target=copy_context().run,
+                                args=(image_descriptions.analyse_entries, f"doc{n}", entries(5), lambda image_id: png()), kwargs={"previous": {}})
                for n in range(2)]
     [t.start() for t in threads]
     [t.join() for t in threads]

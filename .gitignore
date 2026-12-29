@@ -10,3 +10,5 @@ eval/results
 eval/test_docs/
 docs/
 temp/
+/tenant-registry.sqlite*
+/pytest-cache-files-*/

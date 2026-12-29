@@ -58,6 +58,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ValidationError, field_validator
 
+from app.tenants import current
 from app.config import get_settings
 from app.prompts.prompt_builder import _fill, _read_prompt
 from app.prompts.prompt_registry import PROMPT_DIR
@@ -111,30 +112,30 @@ def approved(judgement: FigureJudgement, min_confidence: float) -> bool:
 
 
 # --------------------------------------------------------------------------- metrics
-_metrics: Counter = Counter()
+_metrics = {}
 _metrics_lock = threading.Lock()
 
 
 def metrics_snapshot() -> dict[str, int]:
-    """Process-wide counters since start (no content, no identifiers)."""
+    """Tenant counters since start (no content, no identifiers)."""
     with _metrics_lock:
-        return dict(_metrics)
+        return dict(_metrics.get(current().root, {}))
 
 
 def reset_metrics() -> None:
     with _metrics_lock:
-        _metrics.clear()
+        _metrics.pop(current().root, None)
 
 
 @dataclass
 class Tally:
-    """Counts of one request, mirrored into the process-wide counters."""
+    """Counts of one request, mirrored into the tenant counters."""
     counts: Counter = field(default_factory=Counter)
 
     def add(self, name: str, n: int = 1) -> None:
         self.counts[name] += n
         with _metrics_lock:
-            _metrics[name] += n
+            _metrics.setdefault(current().root, Counter())[name] += n
 
 
 # --------------------------------------------------------------------------- cache
@@ -166,7 +167,7 @@ def _cache_key(scope: tuple, candidate: dict, question: str, fingerprint: str) -
     entry = candidate["entry"]
     context = hashlib.sha256(
         f"{candidate['image_id']}\x00{entry.get('vision')}\x00{figure_text(entry)}".encode()).hexdigest()
-    parts = [*map(str, scope), normalise_question(question), context, fingerprint]
+    parts = [current().name, *map(str, scope), normalise_question(question), context, fingerprint]
     return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
 
 

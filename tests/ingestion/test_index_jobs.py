@@ -78,7 +78,7 @@ def test_invalid_requests_are_rejected_before_queuing(client, auth):
     assert queue(client, auth, visibility="personal").status_code == 400
     assert queue(client, auth, name="a.exe").status_code == 415
     assert queue(client, auth, document_role="slides").status_code == 400
-    assert not index_jobs._jobs
+    assert not index_jobs._state().jobs
 
 
 def test_parse_failure_is_reported_in_the_job(client, auth):
@@ -161,13 +161,13 @@ def test_full_queue_is_429(client, auth, gate, configure):
 
 
 def test_interrupted_jobs_are_marked_failed_at_startup(client, auth):
-    index_jobs.JOB_ROOT.mkdir(parents=True)
+    index_jobs.job_root().mkdir(parents=True)
     job_id = "a" * 32
     record = {"job_id": job_id, "document_id": "doc-1", "course_id": 1, "filename": "bio.txt",
               "sha256": "x", "background": True, "status": "processing", "stage": "embedding",
               "progress": 40, "error": None, "error_code": None, "result": None,
               "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00"}
-    (index_jobs.JOB_ROOT / f"{job_id}.json").write_text(json.dumps(record), encoding="utf-8")
+    (index_jobs.job_root() / f"{job_id}.json").write_text(json.dumps(record), encoding="utf-8")
 
     assert index_jobs.recover_interrupted() == 1
     body = status(client, auth, job_id).json()
@@ -178,7 +178,7 @@ def test_finished_job_records_expire(client, auth, configure):
     configure(INDEX_JOB_TTL_HOURS="1")
     job_id = queue(client, auth).json()["job_id"]
     wait_done(client, auth, job_id)
-    path = index_jobs.JOB_ROOT / f"{job_id}.json"
+    path = index_jobs.job_root() / f"{job_id}.json"
     old = time.time() - 2 * 3600
     os.utime(path, (old, old))
     assert index_jobs.cleanup_expired() == 1

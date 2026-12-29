@@ -28,17 +28,18 @@ def test_chroma_lives_in_a_temp_directory_not_real_storage():
 
 
 def test_runtime_config_is_redirected_to_a_per_test_file():
-    assert not inside(config_module.RUNTIME_CONFIG_PATH, REAL_STORAGE)
-    assert config_module.RUNTIME_CONFIG_PATH == admin_module.RUNTIME_CONFIG_PATH
-    assert not config_module.RUNTIME_CONFIG_PATH.exists()
+    assert not inside(config_module.runtime_config_path(), REAL_STORAGE)
+    assert config_module.runtime_config_path() == admin_module.runtime_config_path()
+    assert not config_module.runtime_config_path().exists()
 
 
 def test_illustrations_are_redirected():
-    assert not inside(illustrations.IMAGE_DIR, REAL_STORAGE)
+    assert not inside(illustrations.image_dir(), REAL_STORAGE)
 
 
 def test_real_provider_credentials_are_not_visible():
     settings = get_settings()
     assert settings.openai_api_key == "" and settings.gemini_api_key == ""
     assert settings.llm_provider == "" and settings.llm_model == ""
-    assert settings.rag_api_key.startswith("test-api-key-")
+    from app.tenants import current
+    assert settings.rag_api_key == current().digest

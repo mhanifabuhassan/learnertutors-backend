@@ -38,17 +38,22 @@ import os
 from pathlib import Path
 import re
 import shutil
+import time
 import uuid
 
 from typing import NamedTuple
 
 from PIL import Image, ImageFilter, ImageStat
 
-from app.config import ROOT, get_settings
+from app.tenants import current
+from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-IMAGE_ROOT = ROOT / "storage" / "document_images"
+
+def image_root() -> Path:
+    return current().root / "document_images"
+
 MANIFEST_VERSION = 3
 MAX_SIDE = 1600                # stored images are scaled down to fit this box
 MAX_SOURCE_PIXELS = 40_000_000  # refuse to decode anything larger (decompression bombs)
@@ -92,7 +97,7 @@ _MARKER = re.compile(r"\[(IMG\d+)(?::[^\]\n]*)?\]")
 def _folder(course_id: int, document_id: str) -> Path:
     """Per-document folder; hashed so a Moodle document_id can never form a path."""
     digest = hashlib.sha256(f"{int(course_id)}:{document_id}".encode()).hexdigest()[:32]
-    return IMAGE_ROOT / digest
+    return image_root() / digest
 
 
 def image_id_for(course_id: int, document_id: str, content_hash: str) -> str:
@@ -404,7 +409,15 @@ def commit_images(staged: StagedImages) -> int:
                 _manifest_payload(staged.course_id, staged.document_id, staged.entries, staged.skipped,
                                   staged.metrics),
                 encoding="utf-8")
-            os.replace(staged.staging, staged.folder)
+            # Windows can briefly retain a handle on the just-written manifest.
+            for attempt in range(4):
+                try:
+                    os.replace(staged.staging, staged.folder)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 3:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
     finally:
         shutil.rmtree(staged.staging, ignore_errors=True)
     return len(staged.entries)
@@ -733,7 +746,7 @@ def course_analyses(course_id: int, exclude_document: str) -> dict[str, dict]:
     """
     found: dict[str, dict] = {}
     try:
-        folders = [p for p in IMAGE_ROOT.iterdir() if p.is_dir() and not p.name.endswith(".tmp")]
+        folders = [p for p in image_root().iterdir() if p.is_dir() and not p.name.endswith(".tmp")]
     except OSError:
         return found
     for folder in folders:

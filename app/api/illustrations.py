@@ -1,4 +1,4 @@
-"""Public image endpoint for /explain illustrations (authorised by the signed URL, not the API key)."""
+"""Tenant-authenticated image endpoint with an additional expiring signature."""
 from fastapi import APIRouter, Query
 from fastapi.responses import FileResponse
 

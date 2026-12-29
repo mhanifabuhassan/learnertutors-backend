@@ -6,6 +6,7 @@ import uuid
 import pytest
 
 import app.tools.illustrations as illustrations
+from app import tenants
 
 PNG = b"\x89PNG\r\n\x1a\nfake-image-bytes"
 
@@ -20,8 +21,16 @@ def parts(url: str) -> tuple[str, str, str]:
     return match.groups()
 
 
-def test_valid_signed_url_serves_the_image_without_an_api_key(client):
-    response = client.get(stored_url())  # deliberately no X-RAG-API-Key header
+@pytest.fixture(autouse=True)
+def authenticated_client(client, auth):
+    client.headers.update(auth)
+
+
+def test_valid_signed_url_requires_the_site_key(client):
+    url = stored_url()
+    response = client.get(url)
+    client.headers.pop("X-RAG-API-Key")
+    assert client.get(url).status_code == 401
     assert response.status_code == 200
     assert response.headers["content-type"] == "image/png"
     assert response.content == PNG
@@ -31,7 +40,7 @@ def test_url_shape_and_expiry_window():
     image_id, expires, _ = parts(stored_url())
     remaining = int(expires) - int(time.time())
     assert 0 < remaining <= illustrations.image_ttl_seconds()
-    assert (illustrations.IMAGE_DIR / f"{image_id}.png").read_bytes() == PNG
+    assert (illustrations.image_dir() / f"{image_id}.png").read_bytes() == PNG
 
 
 def test_links_last_60_minutes_by_default():
@@ -50,8 +59,8 @@ def test_ttl_follows_the_setting_with_a_one_minute_floor(configure):
 def test_cleanup_deletes_only_illustrations_older_than_the_ttl():
     old_id, _, _ = parts(stored_url())
     new_id, _, _ = parts(stored_url())
-    old_path = illustrations.IMAGE_DIR / f"{old_id}.png"
-    new_path = illustrations.IMAGE_DIR / f"{new_id}.png"
+    old_path = illustrations.image_dir() / f"{old_id}.png"
+    new_path = illustrations.image_dir() / f"{new_id}.png"
     stale = time.time() - 61 * 60
     os.utime(old_path, (stale, stale))
 
@@ -61,7 +70,7 @@ def test_cleanup_deletes_only_illustrations_older_than_the_ttl():
 
 
 def test_cleanup_without_an_image_folder_is_a_no_op():
-    assert not illustrations.IMAGE_DIR.exists()
+    assert not illustrations.image_dir().exists()
     assert illustrations.cleanup_expired() == 0
 
 
@@ -75,8 +84,8 @@ def test_expired_and_cleaned_image_is_no_longer_served(client):
 def test_signature_depends_on_the_server_secret(configure):
     image_id, expires, signature = parts(stored_url())
     assert illustrations._signature(image_id, int(expires)) == signature
-    configure(RAG_API_KEY="a-different-secret-" + "k" * 30)
-    assert illustrations._signature(image_id, int(expires)) != signature
+    with tenants.bind(tenants.Site("other", "a" * 64)):
+        assert illustrations._signature(image_id, int(expires)) != signature
 
 
 def test_tampered_signature_is_rejected(client):
@@ -147,8 +156,7 @@ def test_empty_image_data_is_refused():
 
 
 def test_signing_requires_a_configured_secret(configure):
-    configure(RAG_API_KEY="")
-    with pytest.raises(RuntimeError, match="RAG_API_KEY"):
+    with tenants.bind(tenants.Site("invalid", "")), pytest.raises(RuntimeError, match="RAG_API_KEY"):
         illustrations._signature("a" * 32, int(time.time()) + 100)
 
 

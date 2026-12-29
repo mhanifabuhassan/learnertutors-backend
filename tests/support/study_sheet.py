@@ -85,6 +85,6 @@ def chat(client, auth, question=f"/notes {TOPIC}", **extra):
 
 
 def stored_files() -> list[str]:
-    if not temp_files.GENERATED_DIR.is_dir():
+    if not temp_files.generated_dir().is_dir():
         return []
-    return sorted(p.name for p in temp_files.GENERATED_DIR.iterdir())
+    return sorted(p.name for p in temp_files.generated_dir().iterdir())

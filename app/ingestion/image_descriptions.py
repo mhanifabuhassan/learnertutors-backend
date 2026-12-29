@@ -37,7 +37,7 @@ never fail indexing. There is no fallback to another model.
 Image content is untrusted: the prompt tells the model to ignore instructions
 written in an image, and every field is cleaned and length-capped.
 """
-from concurrent.futures import ThreadPoolExecutor
+from app.tenants import TenantPool
 from io import BytesIO
 import functools
 import json
@@ -656,7 +656,7 @@ def analyse_entries(document_id: str, entries: list[dict], read_png: Callable[[s
         return "analysed"
 
     if todo:
-        with ThreadPoolExecutor(max_workers=max(1, min(settings.vision_concurrency, 8)),
+        with TenantPool(max_workers=max(1, min(settings.vision_concurrency, 8)),
                                 thread_name_prefix="vision") as pool:
             bound = [api_usage.bind(functools.partial(run, entry)) for entry in todo]
             for outcome in pool.map(lambda call: call(), bound):

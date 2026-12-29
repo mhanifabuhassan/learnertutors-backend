@@ -19,8 +19,12 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-GENERATED_DIR = ROOT / "storage" / "generated"
+from app.tenants import current
+
+
+def generated_dir() -> Path:
+    return current().root / "generated"
+
 
 logger = logging.getLogger(__name__)
 _ID = re.compile(r"[0-9a-f]{32}")
@@ -46,8 +50,8 @@ class StoredFile:
 
 def _paths(file_id: str, content_type: str) -> tuple[Path, Path]:
     """Data and record paths for ``file_id``."""
-    return (GENERATED_DIR / f"{file_id}.{_EXTENSIONS[content_type]}",
-            GENERATED_DIR / f"{file_id}.json")
+    return (generated_dir() / f"{file_id}.{_EXTENSIONS[content_type]}",
+            generated_dir() / f"{file_id}.json")
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -72,7 +76,7 @@ def store(data: bytes, *, course_id: int, user_id: int, filename: str,
         raise ValueError("Refusing to store an empty file.")
     if content_type not in _EXTENSIONS:
         raise ValueError(f"Unsupported content type: {content_type}")
-    GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+    generated_dir().mkdir(parents=True, exist_ok=True)
     file_id = uuid.uuid4().hex
     expires_at = int(time.time()) + max(60, int(ttl_seconds))
     download_name = _safe_filename(filename, _EXTENSIONS[content_type])
@@ -92,14 +96,14 @@ def store(data: bytes, *, course_id: int, user_id: int, filename: str,
 def _read_record(file_id: str) -> dict | None:
     """The JSON record for ``file_id``, or None if missing or unreadable."""
     try:
-        return json.loads((GENERATED_DIR / f"{file_id}.json").read_text(encoding="utf-8"))
+        return json.loads((generated_dir() / f"{file_id}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
 
 def _delete(file_id: str, record: dict | None) -> None:
     """Remove a file and its record, ignoring files already gone."""
-    paths = [GENERATED_DIR / f"{file_id}.json"]
+    paths = [generated_dir() / f"{file_id}.json"]
     if record and record.get("content_type") in _EXTENSIONS:
         paths.insert(0, _paths(file_id, record["content_type"])[0])
     for path in paths:
@@ -134,12 +138,12 @@ def open_for(file_id: str, *, course_id: int, user_id: int,
 
 def cleanup_expired(now: float | None = None) -> int:
     """Delete expired files, orphaned data files and stale temp files; return files removed."""
-    if not GENERATED_DIR.is_dir():
+    if not generated_dir().is_dir():
         return 0
     now = time.time() if now is None else now
     removed = 0
     recorded: set[str] = set()
-    for record_path in GENERATED_DIR.glob("*.json"):
+    for record_path in generated_dir().glob("*.json"):
         file_id = record_path.stem
         record = _read_record(file_id)
         if record is None or int(record.get("expires_at", 0)) <= now:
@@ -147,7 +151,7 @@ def cleanup_expired(now: float | None = None) -> int:
             removed += 1
         else:
             recorded.add(file_id)
-    for path in GENERATED_DIR.iterdir():
+    for path in generated_dir().iterdir():
         if not path.is_file() or path.suffix == ".json":
             continue
         try:

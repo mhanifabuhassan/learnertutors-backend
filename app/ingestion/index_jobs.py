@@ -30,16 +30,21 @@ import os
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from concurrent.futures import Future
+from app.tenants import TenantPool, current
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from app.config import ROOT, get_settings
+from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-JOB_ROOT = ROOT / "storage" / "index_jobs"
+
+def job_root() -> Path:
+    return current().root / "index_jobs"
+
 
 QUEUED, PROCESSING, READY, FAILED, CANCELLED = "queued", "processing", "ready", "failed", "cancelled"
 ACTIVE_STATUSES = frozenset({QUEUED, PROCESSING})
@@ -55,11 +60,27 @@ class JobQueueFull(Exception):
 
 
 _lock = threading.Lock()                     # guards everything below
-_jobs: dict[str, dict] = {}                  # records of this process's jobs, by job id
-_cancel: dict[str, threading.Event] = {}     # cancel flags of runs in progress
-_document_locks: dict[str, threading.Lock] = {}
-_futures: dict[str, Future] = {}
-_executor: ThreadPoolExecutor | None = None
+
+
+@dataclass
+class JobState:
+    jobs: dict = field(default_factory=dict)
+    cancel: dict = field(default_factory=dict)
+    document_locks: dict = field(default_factory=dict)
+    futures: dict = field(default_factory=dict)
+
+
+_states = {}
+
+
+def _state() -> JobState:
+    key = current().root
+    if key not in _states:
+        _states.setdefault(key, JobState())
+    return _states[key]
+
+
+_executor: TenantPool | None = None
 
 
 def _now() -> str:
@@ -67,14 +88,14 @@ def _now() -> str:
 
 
 def _path(job_id: str) -> Path:
-    return JOB_ROOT / f"{job_id}.json"
+    return job_root() / f"{job_id}.json"
 
 
 def _save(record: dict) -> None:
     """Write a record atomically (temp file + rename). Failures are logged, never raised:
     the in-memory record stays authoritative for this process."""
     try:
-        JOB_ROOT.mkdir(parents=True, exist_ok=True)
+        job_root().mkdir(parents=True, exist_ok=True)
         path = _path(record["job_id"])
         tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
         try:
@@ -98,7 +119,7 @@ def _load(job_id: str) -> dict | None:
 def document_lock(document_id: str) -> threading.Lock:
     """The lock that orders writes and deletes of one document (ids are unique across courses)."""
     with _lock:
-        return _document_locks.setdefault(str(document_id), threading.Lock())
+        return _state().document_locks.setdefault(str(document_id), threading.Lock())
 
 
 def create(document_id: str, course_id: int, filename: str, sha256: str, *,
@@ -113,18 +134,18 @@ def create(document_id: str, course_id: int, filename: str, sha256: str, *,
     """
     document_id = str(document_id)
     with _lock:
-        active = [r for r in _jobs.values()
+        active = [r for r in _state().jobs.values()
                   if r["document_id"] == document_id and r["status"] in ACTIVE_STATUSES]
         if background:
             for record in active:
                 if (record["background"] and record["sha256"] == sha256
-                        and record["course_id"] == int(course_id) and not _cancel[record["job_id"]].is_set()):
+                        and record["course_id"] == int(course_id) and not _state().cancel[record["job_id"]].is_set()):
                     return dict(record), False
-            queued = sum(1 for r in _jobs.values() if r["background"] and r["status"] == QUEUED)
-            if queued >= max(1, get_settings().indexing_queue_limit):
+            queued = sum(1 for r in _state().jobs.values() if r["background"] and r["status"] == QUEUED)
+            if queued >= min(current().queue, max(1, get_settings().indexing_queue_limit)):
                 raise JobQueueFull()
         for record in active:
-            _cancel[record["job_id"]].set()
+            _state().cancel[record["job_id"]].set()
             logger.info("index_job.superseded job=%s document=%s", record["job_id"], document_id)
         now = _now()
         record = {
@@ -134,8 +155,8 @@ def create(document_id: str, course_id: int, filename: str, sha256: str, *,
             "error": None, "error_code": None, "result": None,
             "created_at": now, "updated_at": now,
         }
-        _jobs[record["job_id"]] = record
-        _cancel[record["job_id"]] = threading.Event()
+        _state().jobs[record["job_id"]] = record
+        _state().cancel[record["job_id"]] = threading.Event()
         snapshot = dict(record)
     if background:
         _save(snapshot)
@@ -145,7 +166,7 @@ def create(document_id: str, course_id: int, filename: str, sha256: str, *,
 def update(job_id: str, **fields: Any) -> None:
     """Merge ``fields`` into a record (progress never moves backwards) and persist it."""
     with _lock:
-        record = _jobs.get(job_id)
+        record = _state().jobs.get(job_id)
         if record is None:
             return
         if "progress" in fields:
@@ -160,17 +181,17 @@ def finish(job_id: str) -> None:
     """Forget a finished run's cancel flag and future; its record stays readable.
     A synchronous run's record is dropped entirely (it was never persisted)."""
     with _lock:
-        _cancel.pop(job_id, None)
-        _futures.pop(job_id, None)
-        record = _jobs.get(job_id)
+        _state().cancel.pop(job_id, None)
+        _state().futures.pop(job_id, None)
+        record = _state().jobs.get(job_id)
         if record is not None and not record["background"]:
-            _jobs.pop(job_id, None)
+            _state().jobs.pop(job_id, None)
 
 
 def get(job_id: str, course_id: int) -> dict | None:
     """The job's record, or None when unknown or belonging to another course."""
     with _lock:
-        record = dict(_jobs[job_id]) if job_id in _jobs else None
+        record = dict(_state().jobs[job_id]) if job_id in _state().jobs else None
     if record is None:
         record = _load(job_id)
     if record is None or not record.get("background") or record.get("course_id") != int(course_id):
@@ -181,7 +202,7 @@ def get(job_id: str, course_id: int) -> dict | None:
 def stopper(job_id: str) -> Callable[[], bool]:
     """A callable that is True once the run was cancelled."""
     with _lock:
-        event = _cancel.get(job_id) or threading.Event()
+        event = _state().cancel.get(job_id) or threading.Event()
     return event.is_set
 
 
@@ -194,19 +215,19 @@ def check(job_id: str) -> None:
 def active_runs(document_id: str) -> list[dict]:
     """Copies of the document's queued or processing runs (any course)."""
     with _lock:
-        return [dict(r) for r in _jobs.values()
+        return [dict(r) for r in _state().jobs.values()
                 if r["document_id"] == str(document_id) and r["status"] in ACTIVE_STATUSES
-                and r["job_id"] in _cancel and not _cancel[r["job_id"]].is_set()]
+                and r["job_id"] in _state().cancel and not _state().cancel[r["job_id"]].is_set()]
 
 
 def cancel_document(document_id: str, course_id: int) -> int:
     """Cancel every active run of a document in this course; return how many."""
     cancelled = 0
     with _lock:
-        for record in _jobs.values():
+        for record in _state().jobs.values():
             if (record["document_id"] == str(document_id) and record["course_id"] == int(course_id)
-                    and record["status"] in ACTIVE_STATUSES and record["job_id"] in _cancel):
-                _cancel[record["job_id"]].set()
+                    and record["status"] in ACTIVE_STATUSES and record["job_id"] in _state().cancel):
+                _state().cancel[record["job_id"]].set()
                 cancelled += 1
     if cancelled:
         logger.info("index_job.cancelled document=%s course=%s runs=%s", document_id, course_id, cancelled)
@@ -218,22 +239,30 @@ def submit(job_id: str, work: Callable[[], None]) -> None:
     global _executor
     with _lock:
         if _executor is None:
-            _executor = ThreadPoolExecutor(max_workers=max(1, get_settings().indexing_workers),
-                                           thread_name_prefix="indexing")
-        _futures[job_id] = _executor.submit(work)
+            _executor = TenantPool(max_workers=max(1, get_settings().indexing_workers),
+                                   thread_name_prefix="indexing")
+
+        def run():
+            logger.info("tenant=%s index_job.start job=%s", current().name, job_id)
+            try:
+                work()
+            finally:
+                logger.info("tenant=%s index_job.finish job=%s", current().name, job_id)
+
+        _state().futures[job_id] = _executor.submit(run)
 
 
 def recover_interrupted() -> int:
     """Mark jobs left queued/processing by a previous process as failed; return how many."""
-    if not JOB_ROOT.exists():
+    if not job_root().exists():
         return 0
     recovered = 0
-    for path in JOB_ROOT.glob("*.json"):
+    for path in job_root().glob("*.json"):
         record = _load(path.stem)
         if record is None or record.get("status") not in ACTIVE_STATUSES:
             continue
         with _lock:
-            if record["job_id"] in _jobs:
+            if record["job_id"] in _state().jobs:
                 continue                     # a job of this process, still running
         record.update(status=FAILED, stage="interrupted", error=INTERRUPTED_MESSAGE,
                       error_code=503, updated_at=_now())
@@ -246,11 +275,11 @@ def recover_interrupted() -> int:
 
 def cleanup_expired() -> int:
     """Delete finished job records older than ``INDEX_JOB_TTL_HOURS``; return how many."""
-    if not JOB_ROOT.exists():
+    if not job_root().exists():
         return 0
     cutoff = time.time() - max(1, get_settings().index_job_ttl_hours) * 3600
     removed = 0
-    for path in JOB_ROOT.glob("*.json"):
+    for path in job_root().glob("*.json"):
         try:
             if path.stat().st_mtime >= cutoff:
                 continue
@@ -261,27 +290,27 @@ def cleanup_expired() -> int:
             continue
         path.unlink(missing_ok=True)
         with _lock:
-            _jobs.pop(path.stem, None)
+            _state().jobs.pop(path.stem, None)
         removed += 1
     return removed
 
 
-def shutdown() -> bool:
+def shutdown(*, wait: bool = False) -> bool:
     """Stop the pool without waiting; queued jobs are marked failed at the next start."""
     global _executor
     with _lock:
         executor, _executor = _executor, None
     if executor is None:
         return False
-    executor.shutdown(wait=False, cancel_futures=True)
+    executor.shutdown(wait=wait, cancel_futures=True)
     return True
 
 
 def reset_for_tests() -> None:
     """Drop all in-memory state (tests only)."""
-    shutdown()
+    shutdown(wait=True)
     with _lock:
-        _jobs.clear()
-        _cancel.clear()
-        _futures.clear()
-        _document_locks.clear()
+        _state().jobs.clear()
+        _state().cancel.clear()
+        _state().futures.clear()
+        _state().document_locks.clear()

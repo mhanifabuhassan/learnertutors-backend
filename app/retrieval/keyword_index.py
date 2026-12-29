@@ -15,6 +15,8 @@ import re
 import threading
 import time
 
+from app.tenants import current
+
 # Rebuild a course index at most this often per process; writes in this process
 # invalidate it immediately (see invalidate_course).
 CACHE_TTL_SECONDS = 30.0
@@ -78,7 +80,7 @@ class KeywordIndex:
 
 
 _lock = threading.Lock()
-_cache: dict[tuple[str, int], tuple[float, KeywordIndex]] = {}
+_cache: dict[tuple[object, int, str], tuple[float, KeywordIndex]] = {}
 
 
 def get_course_index(identity: str, course_id: int, loader) -> KeywordIndex:
@@ -86,7 +88,7 @@ def get_course_index(identity: str, course_id: int, loader) -> KeywordIndex:
 
     ``loader()`` returns ``(ids, texts)`` for the course's searchable chunks.
     """
-    key = (identity, int(course_id))
+    key = (current().root, int(course_id), identity)
     now = time.monotonic()
     with _lock:
         cached = _cache.get(key)
@@ -102,8 +104,6 @@ def get_course_index(identity: str, course_id: int, loader) -> KeywordIndex:
 def invalidate_course(course_id: int | None = None) -> None:
     """Forget cached indexes for one course (or all) after a write in this process."""
     with _lock:
-        if course_id is None:
-            _cache.clear()
-        else:
-            for key in [key for key in _cache if key[1] == int(course_id)]:
+        for key in list(_cache):
+            if key[0] == current().root and (course_id is None or key[1] == int(course_id)):
                 del _cache[key]

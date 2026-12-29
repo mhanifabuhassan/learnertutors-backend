@@ -42,11 +42,11 @@ def test_connection_test_endpoint(client, auth):
 
 
 @pytest.mark.parametrize("short_key", ["", "too-short"])
-def test_unconfigured_or_short_server_key_returns_503(client, configure, short_key):
+def test_unregistered_legacy_key_is_rejected(client, configure, short_key):
     configure(RAG_API_KEY=short_key)
     # Even a request that "matches" the configured key must not be accepted.
     response = client.get("/api/v1/chat/tools", headers={"X-RAG-API-Key": short_key})
-    assert response.status_code == 503
+    assert response.status_code == 401
 
 
 def test_health_is_public(client):
@@ -55,8 +55,9 @@ def test_health_is_public(client):
     assert response.json()["status"] == "ok"
 
 
-def test_ready_reports_chunk_count(client):
-    response = client.get("/ready")
+def test_ready_reports_chunk_count(client, auth):
+    assert client.get("/ready").json() == {"status": "ready"}
+    response = client.get("/ready", headers=auth)
     assert response.status_code == 200
     assert response.json() == {"status": "ready", "indexed_chunks": 0}
 

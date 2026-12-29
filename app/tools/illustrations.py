@@ -16,8 +16,12 @@ from fastapi.responses import FileResponse
 from app.config import get_settings
 from app.providers import api_usage
 
-ROOT = Path(__file__).resolve().parents[2]
-IMAGE_DIR = ROOT / "storage" / "illustrations"
+from app.tenants import current
+
+
+def image_dir() -> Path:
+    return current().root / "illustrations"
+
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +36,12 @@ def cleanup_expired(now: float | None = None) -> int:
 
     Age is the PNG's modification time, which _store_image sets when it writes it.
     """
-    if not IMAGE_DIR.is_dir():
+    if not image_dir().is_dir():
         return 0
     now = time.time() if now is None else now
     ttl = image_ttl_seconds()
     removed = 0
-    for path in IMAGE_DIR.glob("*.png"):
+    for path in image_dir().glob("*.png"):
         try:
             if now - path.stat().st_mtime > ttl:
                 path.unlink(missing_ok=True)
@@ -207,9 +211,9 @@ def _store_image(image_bytes: bytes) -> str:
     """Save the PNG under a random ID and return a signed URL valid for image_ttl_seconds()."""
     if not image_bytes:
         raise RuntimeError("Image provider returned an empty image.")
-    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    image_dir().mkdir(parents=True, exist_ok=True)
     image_id = uuid.uuid4().hex
-    (IMAGE_DIR / f"{image_id}.png").write_bytes(image_bytes)
+    (image_dir() / f"{image_id}.png").write_bytes(image_bytes)
     expires = int(time.time()) + image_ttl_seconds()
     signature = _signature(image_id, expires)
     return f"/api/v1/illustrations/{image_id}?expires={expires}&signature={signature}"
@@ -230,7 +234,7 @@ def serve_illustration(image_id: str, expires: int, signature: str) -> FileRespo
     expected = _signature(image_id, expires)
     if not hmac.compare_digest(signature, expected):
         raise HTTPException(403, "Invalid illustration signature.")
-    path = IMAGE_DIR / f"{image_id}.png"
+    path = image_dir() / f"{image_id}.png"
     if not path.is_file():
         raise HTTPException(404, "Illustration not found.")
     return FileResponse(path, media_type="image/png", filename="explanation.png")

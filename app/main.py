@@ -5,10 +5,12 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.config import apply_tracing_policy, get_settings
+from app.config import Settings, apply_tracing_policy
+from app import tenants
+from app.security import TenantBoundary
 
 # Disable LangSmith tracing before any LangChain module is imported or used.
 apply_tracing_policy()
@@ -16,7 +18,7 @@ apply_tracing_policy()
 from app.api import admin, chat, document_images, documents, downloads, illustrations  # noqa: E402
 
 # Configure application logging before importing/serving requests.
-s = get_settings()
+s = Settings()
 configured_log_level = getattr(logging, s.log_level.upper(), logging.INFO)
 logging.basicConfig(
     level=configured_log_level,
@@ -67,18 +69,16 @@ async def sweep_generated_files():
 
     while True:
         try:
-            await asyncio.to_thread(cleanup_expired)
+            for site in tenants.sites():
+                with tenants.bind(site):
+                    for cleanup in (cleanup_expired, illustration_store.cleanup_expired, index_jobs.cleanup_expired):
+                        try:
+                            await asyncio.to_thread(cleanup)
+                        except Exception:
+                            request_logger.exception("tenant=%s cleanup failed", site.name)
         except Exception:
-            request_logger.exception("generated_files.cleanup_failed")
-        try:
-            await asyncio.to_thread(illustration_store.cleanup_expired)
-        except Exception:
-            request_logger.exception("illustrations.cleanup_failed")
-        try:
-            await asyncio.to_thread(index_jobs.cleanup_expired)
-        except Exception:
-            request_logger.exception("index_jobs.cleanup_failed")
-        await asyncio.sleep(max(30, get_settings().generated_files_cleanup_seconds))
+            request_logger.exception("Tenant sweep failed")
+        await asyncio.sleep(max(30, s.generated_files_cleanup_seconds))
 
 
 @asynccontextmanager
@@ -88,11 +88,11 @@ async def lifespan(_app: FastAPI):
     Indexing jobs a previous process left unfinished are marked failed."""
     from app.ingestion import index_jobs
 
-    await warm_vector_store()
-    try:
-        await asyncio.to_thread(index_jobs.recover_interrupted)
-    except Exception:
-        request_logger.exception("startup.index_jobs.recover_failed")
+    for site in tenants.sites():
+        with tenants.bind(site):
+            request_logger.info("tenant=%s startup", site.name)
+            await warm_vector_store()
+            await asyncio.to_thread(index_jobs.recover_interrupted)
     sweeper = asyncio.create_task(sweep_generated_files())
     yield
     sweeper.cancel()
@@ -128,6 +128,7 @@ app.include_router(document_images.router, prefix="/api/v1")
 @app.middleware("http")
 async def log_requests(request, call_next):
     """Attach a correlation ID and log every request without logging secrets."""
+    tenant = tenants.current().name if request.scope["path"] not in ("/health", "/ready") else "-"
     started = time.perf_counter()
     request_id = uuid.uuid4().hex
     status_code = "error"
@@ -135,8 +136,8 @@ async def log_requests(request, call_next):
     client_host = request.client.host if request.client else "unknown"
 
     request_logger.info(
-        "request.start id=%s method=%s path=%s client=%s",
-        request_id,
+        "request.start tenant=%s id=%s method=%s path=%s client=%s",
+        tenant, request_id,
         request.method,
         request.url.path,
         client_host,
@@ -149,21 +150,25 @@ async def log_requests(request, call_next):
         return response
     except Exception:
         request_logger.exception(
-            "request.error id=%s method=%s path=%s",
-            request_id,
+            "request.error tenant=%s id=%s method=%s path=%s",
+            tenant, request_id,
             request.method,
             request.url.path,
         )
         raise
     finally:
         request_logger.info(
-            "request.finish id=%s method=%s path=%s status=%s duration_ms=%.2f",
-            request_id,
+            "request.finish tenant=%s id=%s method=%s path=%s status=%s duration_ms=%.2f",
+            tenant, request_id,
             request.method,
             request.url.path,
             status_code,
             (time.perf_counter() - started) * 1000,
         )
+
+
+# Registered last so this boundary also protects signed file routes.
+app.add_middleware(TenantBoundary)
 
 
 @app.get("/health")
@@ -173,13 +178,21 @@ def health():
 
 
 @app.get("/ready")
-def ready():
+def ready(request: Request):
     """Readiness check: Chroma opens and reports its chunk count, otherwise 503."""
     try:
         from app.retrieval.vector_store import get_collection
 
-        collection = get_collection()
-        return {"status": "ready", "indexed_chunks": collection.count()}
+        if "x-rag-api-key" in request.headers:
+            return {"status": "ready", "indexed_chunks": get_collection().count()}
+        # Public probes must not disclose tenant names or document counts.
+        sites = tenants.sites()
+        if not sites:
+            raise RuntimeError("No active sites")
+        for site in sites:
+            with tenants.bind(site):
+                get_collection().count()
+        return {"status": "ready"}
     except Exception:
         logging.exception("Readiness check failed")
         return JSONResponse(

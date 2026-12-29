@@ -1,6 +1,6 @@
 """Admin endpoints Moodle uses to push the chat/image/embedding provider, model and API keys.
 
-Keys are Fernet-encrypted into ``storage/runtime_config.json``. ``get_settings()``
+Keys are Fernet-encrypted into ``storage/tenants/<site>/runtime_config.json``. ``get_settings()``
 reloads that file when it changes, so new values apply to the next request in
 every worker without a restart. Key values are never returned.
 
@@ -29,7 +29,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from app.config import (
-    RUNTIME_CONFIG_PATH, Settings, encrypt_provider_secret, get_settings, reload_settings,
+    runtime_config_path, Settings, encrypt_provider_secret, get_settings, reload_settings,
 )
 from app.security import RequireApiKey
 from app.providers.configuration_check import run_configuration_checks
@@ -133,6 +133,11 @@ class ConfigurationTestRequest(_ProviderSelection):
 
 def _validate_key_lengths(request: _ProviderSelection) -> None:
     """422 if a supplied key has an implausible length, without echoing its value."""
+    if get_settings().app_env == "production":
+        selected = (request.llm_provider, request.embedding_provider,
+                    request.image_provider, request.vision_provider)
+        if any(provider not in ("", "openai") for provider in selected) or getattr(request, "fallback_model", ""):
+            raise HTTPException(422, "Only OpenAI is enabled.")
     for field, _, _, _ in _KEY_FIELDS:
         credential = getattr(request, field)
         if credential is not None and not 20 <= len(credential) <= 512:
@@ -168,10 +173,10 @@ def _embedding_source(runtime_data: dict[str, Any]) -> Literal["moodle", "env"]:
 
 def _read_runtime_file() -> dict[str, Any]:
     """Return the current runtime config, or an empty dict if it is missing or unreadable."""
-    if not RUNTIME_CONFIG_PATH.is_file():
+    if not runtime_config_path().is_file():
         return {}
     try:
-        data = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
+        data = json.loads(runtime_config_path().read_text(encoding="utf-8"))
     except (ValueError, OSError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -179,7 +184,7 @@ def _read_runtime_file() -> dict[str, Any]:
 
 def _write_runtime_file(values: dict[str, Any]) -> None:
     """Atomically replace the runtime config file (write a temp file, then rename)."""
-    temporary = RUNTIME_CONFIG_PATH.with_suffix(".tmp")
+    temporary = runtime_config_path().with_suffix(".tmp")
     temporary.write_text(json.dumps(values, indent=2), encoding="utf-8")
     if os.name == "posix":
         try:
@@ -187,7 +192,7 @@ def _write_runtime_file(values: dict[str, Any]) -> None:
         except OSError:
             # Fernet encryption remains the primary protection.
             pass
-    temporary.replace(RUNTIME_CONFIG_PATH)
+    temporary.replace(runtime_config_path())
 
 
 @router.post("/connection-test")
@@ -333,7 +338,7 @@ def update_config(request: RuntimeConfigRequest):
 
     try:
         with _config_lock:
-            RUNTIME_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            runtime_config_path().parent.mkdir(parents=True, exist_ok=True)
             current_data = _read_runtime_file()
             before = get_settings()
             identity_before = before.embedding_identity

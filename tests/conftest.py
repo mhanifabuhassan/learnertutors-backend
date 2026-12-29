@@ -10,6 +10,7 @@ Safety rules enforced here:
 """
 import atexit
 import hashlib
+import json
 import math
 import os
 import re
@@ -70,26 +71,17 @@ os.environ.update({
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-import app.api.admin as admin_module  # noqa: E402
+from app import tenants
 import app.config as config_module  # noqa: E402
-import app.ingestion.document_images as document_images_module  # noqa: E402
-import app.tools.illustrations as illustrations_module  # noqa: E402
-import app.common.temp_files as temp_files_module  # noqa: E402
-import app.tools.exam_blueprint as exam_blueprint_module  # noqa: E402
 import app.ingestion.index_jobs as index_jobs_module  # noqa: E402
 import app.retrieval.vector_store as vector_store  # noqa: E402
 from app.main import app as fastapi_app  # noqa: E402
-
-# Captured at import so teardown still works when a test monkeypatches get_collection.
-_real_get_collection = vector_store.get_collection
-_real_get_image_collection = vector_store.get_image_collection
-
 
 def pytest_sessionfinish(session, exitstatus):
     """Release Chroma's open SQLite handle so the temp directory can be deleted on Windows."""
     import gc
 
-    vector_store.reset_vector_store_cache()
+    vector_store._states.clear()
     try:
         from chromadb.api.shared_system_client import SharedSystemClient
         SharedSystemClient.clear_system_cache()
@@ -124,21 +116,21 @@ def block_network(monkeypatch):
 # Settings isolation
 # ---------------------------------------------------------------------------
 def reset_settings_cache() -> None:
-    config_module._settings_cache = None
-    config_module._settings_cache_mtime = None
+    config_module._cache.clear()
 
 
 @pytest.fixture(autouse=True)
 def isolated_runtime(tmp_path, monkeypatch):
     """Per-test runtime config file, fresh settings cache, empty vector store."""
-    runtime_path = tmp_path / "runtime_config.json"
-    monkeypatch.setattr(config_module, "RUNTIME_CONFIG_PATH", runtime_path)
-    monkeypatch.setattr(admin_module, "RUNTIME_CONFIG_PATH", runtime_path)
-    monkeypatch.setattr(illustrations_module, "IMAGE_DIR", tmp_path / "illustrations")
-    monkeypatch.setattr(document_images_module, "IMAGE_ROOT", tmp_path / "document_images")
-    monkeypatch.setattr(temp_files_module, "GENERATED_DIR", tmp_path / "generated")
-    monkeypatch.setattr(exam_blueprint_module, "BLUEPRINT_ROOT", tmp_path / "exam_blueprints")
-    monkeypatch.setattr(index_jobs_module, "JOB_ROOT", tmp_path / "index_jobs")
+    monkeypatch.setattr(tenants, "REGISTRY", tmp_path / "sites.sqlite")
+    monkeypatch.setattr(tenants, "STORAGE", tmp_path / "data")
+    with monkeypatch.context() as patch:
+        patch.setattr(tenants.secrets, "token_urlsafe", lambda _: TEST_API_KEY)
+        tenants.manage("create", "test", tmp_path / "test.key")
+    site, = tenants.sites()
+    token = tenants._current.set(site)
+    runtime_path = config_module.runtime_config_path()
+    site.root.mkdir(parents=True)
     index_jobs_module.reset_for_tests()
     reset_settings_cache()
     from app.retrieval import figure_relevance
@@ -147,24 +139,28 @@ def isolated_runtime(tmp_path, monkeypatch):
     yield runtime_path
     index_jobs_module.reset_for_tests()
     reset_settings_cache()
-    # Keep one shared Chroma database (fast) but start every test empty. The
-    # collections are dropped, not emptied record by record: a collection emptied
-    # that way can intermittently fail its next query with "Error creating hnsw
-    # segment reader: Nothing found on disk".
-    names = [_real_get_collection().name, _real_get_image_collection().name]
-    client = vector_store._client
-    for name in names:
-        try:
-            client.delete_collection(name)
-        except Exception:  # pragma: no cover - already gone
-            pass
-    vector_store.reset_vector_store_cache()
+    # Use real, separate on-disk stores, including when the test registers
+    # additional sites. Avoid sharing Rust index handles with subsequent tests.
+    for state in vector_store._states.values():
+        if state.client is not None:
+            state.client.close()
+    vector_store._states.clear()
+    index_jobs_module._states.clear()
+    tenants._current.reset(token)
 
 
 @pytest.fixture
 def configure(monkeypatch):
     """Override settings via environment variables, e.g. configure(CHUNK_SIZE="300")."""
     def apply(**env: str) -> None:
+        # Seed test provider keys through the same encrypted per-site file as Moodle.
+        path = config_module.runtime_config_path()
+        for section, provider, field in config_module._RUNTIME_KEY_FIELDS:
+            if field.upper() in env:
+                data = json.loads(path.read_text()) if path.exists() else {}
+                value = env.pop(field.upper())
+                data.setdefault(section, {})[provider] = config_module.encrypt_provider_secret(value) if value else ""
+                path.write_text(json.dumps(data))
         for key, value in env.items():
             monkeypatch.setenv(key, str(value))
         reset_settings_cache()

@@ -1,7 +1,7 @@
 """Helpers for the admin configuration endpoints."""
 import json
 
-from cryptography.fernet import Fernet
+from app.config import decrypt_provider_secret
 
 
 BASE = {"llm_provider": "openai", "llm_model": "chat-model-x"}
@@ -16,4 +16,4 @@ def stored(runtime_path):
 
 
 def decrypt(token: str) -> str:
-    return Fernet(__import__("os").environ["RUNTIME_CONFIG_ENCRYPTION_KEY"].encode()).decrypt(token.encode()).decode()
+    return decrypt_provider_secret(token)

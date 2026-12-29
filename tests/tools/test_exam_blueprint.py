@@ -128,16 +128,16 @@ def test_disabled_papers_are_left_out_and_delete_removes_the_record():
 
 def test_unreadable_records_are_skipped():
     eb.save_blueprint(1, "doc-a", "a.pdf", "h1", blueprint())
-    eb.BLUEPRINT_ROOT.joinpath("broken.json").write_text("{not json", encoding="utf-8")
-    eb.BLUEPRINT_ROOT.joinpath("other.json").write_text(
+    eb.blueprint_root().joinpath("broken.json").write_text("{not json", encoding="utf-8")
+    eb.blueprint_root().joinpath("other.json").write_text(
         '{"course_id": 1, "enabled": true, "blueprint": {"sections": []}}', encoding="utf-8")
     assert len(eb.course_blueprints(1)) == 1
 
 
 def test_document_ids_never_form_paths():
     eb.save_blueprint(1, "../../evil", "a.pdf", "h", blueprint())
-    files = list(eb.BLUEPRINT_ROOT.iterdir())
-    assert len(files) == 1 and files[0].parent == eb.BLUEPRINT_ROOT
+    files = list(eb.blueprint_root().iterdir())
+    assert len(files) == 1 and files[0].parent == eb.blueprint_root()
 
 
 # --------------------------------------------------------------------------- analysis
@@ -205,18 +205,18 @@ def test_a_document_id_cannot_be_claimed_by_a_second_course():
 
 
 def test_concurrent_saves_of_one_document_leave_one_valid_record():
-    from concurrent.futures import ThreadPoolExecutor
+    from app.tenants import TenantPool
     papers = [blueprint(section(question_count=n)) for n in range(1, 21)]
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with TenantPool(max_workers=8) as pool:
         list(pool.map(lambda p: eb.save_blueprint(1, "doc-a", "a.pdf", f"h{p.question_count()}", p),
                       papers))
-    files = list(eb.BLUEPRINT_ROOT.iterdir())
+    files = list(eb.blueprint_root().iterdir())
     assert [f.suffix for f in files] == [".json"]                       # no temp files left behind
     assert len(eb.course_blueprints(1)) == 1
 
 
 def test_concurrent_claims_from_two_courses_have_one_winner():
-    from concurrent.futures import ThreadPoolExecutor
+    from app.tenants import TenantPool
 
     def claim(course):
         try:
@@ -225,7 +225,7 @@ def test_concurrent_claims_from_two_courses_have_one_winner():
         except eb.BlueprintConflict:
             return None
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with TenantPool(max_workers=8) as pool:
         winners = {c for c in pool.map(claim, [1, 2] * 10) if c}
     assert len(winners) == 1
 

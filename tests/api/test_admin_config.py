@@ -35,9 +35,9 @@ def test_keys_are_encrypted_on_disk_never_plaintext(client, auth, runtime_path):
     assert decrypt(data["image_provider_api_keys"]["openai"]) == OPENAI_IMAGE_KEY
 
 
-def test_stored_keys_override_environment_values(client, auth, configure):
-    configure(OPENAI_API_KEY="env-fallback-key-" + "z" * 20)
-    assert config_module.get_settings().openai_api_key.startswith("env-fallback")
+def test_shared_environment_key_is_ignored(client, auth, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "env-fallback-key-" + "z" * 20)
+    assert config_module.get_settings().openai_api_key == ""
     post(client, auth, openai_api_key=OPENAI_KEY)
     reset_settings_cache()
     assert config_module.get_settings().openai_api_key == OPENAI_KEY
@@ -173,7 +173,8 @@ def test_only_allowed_runtime_fields_are_applied(runtime_path):
     reset_settings_cache()
     settings = config_module.get_settings()
     assert settings.llm_model == "ok-model"
-    assert settings.rag_api_key.startswith("test-api-key-")
+    from app.tenants import current
+    assert settings.rag_api_key == current().digest
     assert "evil" not in settings.chroma_path
 
 

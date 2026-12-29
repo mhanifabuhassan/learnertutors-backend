@@ -2,7 +2,7 @@
 import re
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from app.tenants import TenantPool
 
 from app.config import Settings, get_settings
 from app.schemas import SourceItem
@@ -21,16 +21,16 @@ NO_CONTEXT_ANSWER = (
 # smaller default worker pool. Tune with RETRIEVAL_WORKERS for the host.
 # Created lazily so an app shutdown (lifespan) can stop it and a later
 # startup in the same process gets a fresh pool.
-_executor: ThreadPoolExecutor | None = None
+_executor: TenantPool | None = None
 _executor_lock = threading.Lock()
 
 
-def get_retrieval_executor() -> ThreadPoolExecutor:
+def get_retrieval_executor() -> TenantPool:
     """Return the shared retrieval thread pool, creating it on first use."""
     global _executor
     with _executor_lock:
         if _executor is None:
-            _executor = ThreadPoolExecutor(
+            _executor = TenantPool(
                 max_workers=max(1, get_settings().retrieval_workers),
                 thread_name_prefix="rag-retrieval",
             )

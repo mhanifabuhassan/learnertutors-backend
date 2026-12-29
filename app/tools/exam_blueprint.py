@@ -26,14 +26,18 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
-from app.config import ROOT, Settings, get_settings
+from app.tenants import current
+from app.config import Settings, get_settings
 from app.prompts.prompt_builder import _fill, _read_prompt
 from app.prompts.prompt_registry import PROMPT_DIR
 from app.providers import llm_provider
 
 logger = logging.getLogger(__name__)
 
-BLUEPRINT_ROOT = ROOT / "storage" / "exam_blueprints"
+
+def blueprint_root() -> Path:
+    return current().root / "exam_blueprints"
+
 PROMPT_FILE = PROMPT_DIR / "graph" / "exam_blueprint.md"
 PAST_EXAM_ROLE = "past_exam"
 COURSE_MATERIAL_ROLE = "course_material"
@@ -232,7 +236,7 @@ def analyse_paper(filename: str, sections: list[dict],
 def _path(course_id: int, document_id: str) -> Path:
     """Record path; hashed so a Moodle document_id can never form a path."""
     digest = hashlib.sha256(f"{int(course_id)}:{document_id}".encode()).hexdigest()[:32]
-    return BLUEPRINT_ROOT / f"{digest}.json"
+    return blueprint_root() / f"{digest}.json"
 
 
 def content_hash(content: bytes) -> str:
@@ -336,9 +340,9 @@ def set_enabled(course_id: int, document_id: str, enabled: bool) -> bool:
 
 def document_course(document_id: str) -> int | None:
     """The course that stored a blueprint under this document id, or None."""
-    if not BLUEPRINT_ROOT.is_dir():
+    if not blueprint_root().is_dir():
         return None
-    for path in BLUEPRINT_ROOT.glob("*.json"):
+    for path in blueprint_root().glob("*.json"):
         record = _read(path)
         if record and record.get("document_id") == str(document_id) \
                 and isinstance(record.get("course_id"), int):
@@ -353,10 +357,10 @@ def course_blueprints(course_id: int) -> list[ExamBlueprint]:
     The same file uploaded under several document ids counts once (newest
     record kept), so a re-uploaded paper does not get double weight in the merge.
     """
-    if not BLUEPRINT_ROOT.is_dir():
+    if not blueprint_root().is_dir():
         return []
     found = []
-    for path in BLUEPRINT_ROOT.glob("*.json"):
+    for path in blueprint_root().glob("*.json"):
         record = _read(path)
         if not record or record.get("course_id") != int(course_id) or not record.get("enabled"):
             continue

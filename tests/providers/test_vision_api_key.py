@@ -130,7 +130,7 @@ def test_old_moodle_without_a_vision_key_uses_the_chat_key(client, auth, keys_us
     assert keys_used == [CHAT_KEY]
 
 
-def test_old_install_falls_back_to_the_env_chat_key(client, auth, configure, keys_used):
+def test_vision_falls_back_to_the_tenant_chat_key(client, auth, configure, keys_used):
     configure(OPENAI_API_KEY="sk-env-chat-" + "e" * 30)
     post(client, auth, **VISION)
     describe()

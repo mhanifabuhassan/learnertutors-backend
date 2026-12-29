@@ -229,7 +229,7 @@ def test_malformed_or_unknown_ids_are_not_found(client, auth, stored, file_id):
 
 
 def test_expired_file_is_refused_and_deleted(client, auth, stored):
-    record_path = temp_files.GENERATED_DIR / f"{stored}.json"
+    record_path = temp_files.generated_dir() / f"{stored}.json"
     record = json.loads(record_path.read_text())
     record["expires_at"] = int(time.time()) - 1
     record_path.write_text(json.dumps(record))
@@ -242,10 +242,10 @@ def test_expired_file_is_refused_and_deleted(client, auth, stored):
 def test_cleanup_removes_expired_and_orphaned_files_only():
     keep = temp_files.store(b"%PDF-keep", course_id=1, user_id=10, filename="a", ttl_seconds=3600)
     old = temp_files.store(b"%PDF-old", course_id=1, user_id=10, filename="b", ttl_seconds=3600)
-    orphan = temp_files.GENERATED_DIR / ("f" * 32 + ".pdf")
+    orphan = temp_files.generated_dir() / ("f" * 32 + ".pdf")
     orphan.write_bytes(b"%PDF-orphan")
     now = time.time()
-    record_path = temp_files.GENERATED_DIR / f"{old.file_id}.json"
+    record_path = temp_files.generated_dir() / f"{old.file_id}.json"
     record = json.loads(record_path.read_text())
     record["expires_at"] = int(now) - 5
     record_path.write_text(json.dumps(record))
@@ -279,7 +279,7 @@ def test_app_startup_sweeps_expired_files():
     from app.main import app as fastapi_app
 
     old = temp_files.store(b"%PDF-old", course_id=1, user_id=10, filename="b", ttl_seconds=3600)
-    record_path = temp_files.GENERATED_DIR / f"{old.file_id}.json"
+    record_path = temp_files.generated_dir() / f"{old.file_id}.json"
     record = json.loads(record_path.read_text())
     record["expires_at"] = int(time.time()) - 5
     record_path.write_text(json.dumps(record))

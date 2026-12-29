@@ -7,6 +7,7 @@ it existed). Chunks are embedded with their document title and heading in
 front, so short chunks still carry their topic. Search always filters on
 course, retrieval flag and visibility.
 """
+from dataclasses import dataclass
 import hashlib
 import logging
 import math
@@ -22,28 +23,43 @@ from app.ingestion.index_jobs import IndexCancelled
 from app.providers import api_usage
 from app.providers.embedding_provider import embed_texts
 
-_client = None
-_collection = None
-_collection_identity = None     # embedding identity the open collection belongs to
-_collection_name = None
-_image_collection = None        # image records (see the image index section below)
-_retrieval_metadata_migrated = False
+from app.tenants import current
+
+
+@dataclass
+class VectorState:
+    client: object = None
+    collection: object = None
+    collection_identity: str | None = None
+    collection_name: str | None = None
+    image_collection: object = None
+    retrieval_metadata_migrated: bool = False
+
+
+_states = {}
+
+
+def _store() -> VectorState:
+    key = current().root
+    if key not in _states:
+        _states.setdefault(key, VectorState())
+    return _states[key]
+
+
 _lock = threading.Lock()
 logger = logging.getLogger(__name__)
 
 def reset_vector_store_cache() -> None:
     """Reopen Chroma on the next operation after embedding configuration changes."""
-    global _client, _collection, _collection_identity, _retrieval_metadata_migrated
-    global _collection_name, _image_collection
+    state = _store()
     with _lock:
-        _client = None
-        _collection = None
-        _collection_identity = None
-        _collection_name = None
-        _image_collection = None
-        _retrieval_metadata_migrated = False
+        state.client = None
+        state.collection = None
+        state.collection_identity = None
+        state.collection_name = None
+        state.image_collection = None
+        state.retrieval_metadata_migrated = False
     keyword_index.invalidate_course()
-
 
 
 class DocumentCourseConflictError(ValueError):
@@ -57,19 +73,18 @@ def get_collection():
     notices through ``get_settings()``; the collection is reopened when the
     identity no longer matches the one it was opened for.
     """
-    global _client, _collection, _collection_identity, _retrieval_metadata_migrated
-    global _collection_name, _image_collection
 
+    state = _store()
     with _lock:
         settings = get_settings()
-        if _collection is not None and _collection_identity != settings.embedding_identity:
+        if state.collection is not None and state.collection_identity != settings.embedding_identity:
             logger.info("Chroma collection switch: embedding configuration changed.")
-            _collection = None
-            _image_collection = None
-            _retrieval_metadata_migrated = False
-        if _collection is None:
+            state.collection = None
+            state.image_collection = None
+            state.retrieval_metadata_migrated = False
+        if state.collection is None:
             initialization_started = time.perf_counter()
-            _client = chromadb.PersistentClient(
+            state.client = chromadb.PersistentClient(
                 path=settings.chroma_absolute_path
             )
             # Keep each embedding space isolated so vectors from different
@@ -80,7 +95,7 @@ def get_collection():
             suffix = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:8]
             model_slug = re.sub(r"[^a-zA-Z0-9_]", "_", embedding_model)[:16].strip("_")
             collection_name = f"{settings.chroma_collection[:25]}_{embedding_provider}_{model_slug}_{suffix}"[:63]
-            _collection = _client.get_or_create_collection(
+            state.collection = state.client.get_or_create_collection(
                 name=collection_name,
                 metadata={
                     "hnsw:space": "cosine",
@@ -88,8 +103,8 @@ def get_collection():
                     "embedding_model": embedding_model,
                 },
             )
-            _collection_identity = identity
-            _collection_name = collection_name
+            state.collection_identity = identity
+            state.collection_name = collection_name
             logger.info(
                 "Chroma collection opened name=%s provider=%s model=%s duration_ms=%.2f",
                 collection_name,
@@ -99,17 +114,17 @@ def get_collection():
             )
 
         # Preserve retrieval access for chunks indexed before this feature.
-        if not _retrieval_metadata_migrated:
+        if not state.retrieval_metadata_migrated:
             migration_started = time.perf_counter()
             logger.info("Chroma metadata migration started.")
-            _migrate_retrieval_metadata(_collection)
-            _retrieval_metadata_migrated = True
+            _migrate_retrieval_metadata(state.collection)
+            state.retrieval_metadata_migrated = True
             logger.info(
                 "Chroma metadata migration finished duration_ms=%.2f",
                 (time.perf_counter() - migration_started) * 1000,
             )
 
-    return _collection
+    return state.collection
 
 # Migrate existing chunks in the collection to ensure they have a retrieval_enabled flag.
 def _migrate_retrieval_metadata(collection):
@@ -863,14 +878,14 @@ _open_text_collection = get_collection     # bound here, so a patched get_collec
 
 def get_image_collection():
     """The image collection paired with the active text collection (same embedding identity)."""
-    global _image_collection
     _open_text_collection()                  # opens the client / switches identity first
+    state = _store()
     with _lock:
-        if _image_collection is None:
-            name = f"{(_collection_name or 'ragassistant')[:58]}_img"
-            _image_collection = _client.get_or_create_collection(
+        if state.image_collection is None:
+            name = f"{(state.collection_name or 'ragassistant')[:58]}_img"
+            state.image_collection = state.client.get_or_create_collection(
                 name=name, metadata={"hnsw:space": "cosine", "kind": "document_images"})
-        return _image_collection
+        return state.image_collection
 
 
 def _image_where(document_id: str, course_id: int) -> dict:

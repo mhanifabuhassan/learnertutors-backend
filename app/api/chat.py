@@ -251,6 +251,10 @@ async def _exam_paper_response(result: dict, request: ChatRequest, request_id: s
 async def ask(request: ChatRequest, http_request: Request):
     """Answer a chat message (see ``_ask``); its API requests are counted and logged per request."""
     request_id = getattr(http_request.state, "request_id", "unknown")
+    if get_settings().app_env == "production" and (
+        request.provider != "openai" or request.fallback_provider or request.fallback_model
+    ):
+        raise HTTPException(422, "Only OpenAI is enabled.")
     with api_usage.track("chat", request_id):
         return await _ask(request, http_request)
 

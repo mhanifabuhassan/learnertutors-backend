@@ -49,7 +49,7 @@ def image_diagnostics(
 
 @router.get("/metrics")
 def figure_metrics():
-    """Process-wide counters of the figure relevance cascade since the backend started:
+    """Tenant counters of the figure relevance cascade since the backend started:
     candidates, Stage 1 rejections (by reason), Stage 2 text-judge calls and decisions,
     Stage 3 vision calls and outcomes, cache hits and misses, figures approved. Counts
     only: no questions, documents or identifiers. Compare against the per-document

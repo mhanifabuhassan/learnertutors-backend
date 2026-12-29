@@ -4,7 +4,7 @@ Two sources are combined:
 
 * ``.env`` / environment variables (``Settings``): secrets, provider URLs and
   timeouts, the default embedding provider/model, storage paths and limits.
-* ``storage/runtime_config.json``: the chat/image/vision/embedding provider, model and
+* ``storage/tenants/<site>/runtime_config.json``: the chat/image/vision/embedding provider, model and
   Fernet-encrypted API keys that Moodle pushes via ``POST /admin/config``. A
   Moodle embedding selection overrides ``EMBEDDING_PROVIDER``/``EMBEDDING_MODEL``;
   without one, the ``.env`` embedding settings apply.
@@ -12,6 +12,8 @@ Two sources are combined:
   process picks up a new model or key on its next request.
 """
 from pathlib import Path
+import base64
+import hmac
 import json
 import logging
 import os
@@ -23,9 +25,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from dotenv import load_dotenv
 from cryptography.fernet import Fernet, InvalidToken
 
+from app.tenants import current
+
 load_dotenv()
 ROOT = Path(__file__).resolve().parent.parent
-RUNTIME_CONFIG_PATH = ROOT / "storage" / "runtime_config.json"
+
+
+def runtime_config_path() -> Path:
+    return current().root / "runtime_config.json"
+
 logger = logging.getLogger(__name__)
 
 # Relevance cut-offs measured per embedding model (provider, model). Distances are not
@@ -43,7 +51,7 @@ class Settings(BaseSettings):
     app_env: str = "development"
     log_level: str = "INFO"
     log_prompts: bool = False
-    # Shared Moodle-to-FastAPI secret. Source it only from the backend environment/.env.
+    # Per-site signing material. The legacy environment API key cannot authenticate requests.
     rag_api_key: str = Field(default="", validation_alias="RAG_API_KEY")
 
     # Text-generation selection is supplied by Moodle and persisted at runtime.
@@ -71,7 +79,7 @@ class Settings(BaseSettings):
     vision_openai_api_key: str = ""
     vision_gemini_api_key: str = ""
 
-    # Environment credentials remain as fallback for existing deployments.
+    # Tenant settings strip process-wide credentials before applying runtime overrides.
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     openai_embed_model: str = "text-embedding-3-small"
@@ -340,7 +348,9 @@ def _runtime_fernet() -> Fernet:
             "Generate one with: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
         )
     try:
-        return Fernet(key.encode("ascii"))
+        Fernet(key.encode("ascii"))  # validate the master key
+        subkey = hmac.digest(base64.urlsafe_b64decode(key), b"provider:" + current().name.encode(), "sha256")
+        return Fernet(base64.urlsafe_b64encode(subkey))
     except (ValueError, UnicodeEncodeError) as exc:
         raise RuntimeError("RUNTIME_CONFIG_ENCRYPTION_KEY must be a valid Fernet key.") from exc
 
@@ -364,7 +374,7 @@ def decrypt_provider_secret(value: str) -> str:
 _RUNTIME_FIELDS = {"llm_provider", "llm_model", "image_model", "image_provider", "reuse_chat_api_key",
                    "embedding_reuse_chat_api_key", "vision_provider", "vision_model"}
 _RUNTIME_KEY_FIELDS = (
-    # Moodle-managed chat credentials take precedence over environment values.
+    # Credentials are never inherited from process-wide defaults.
     ("provider_api_keys", "openai", "openai_api_key"),
     ("provider_api_keys", "gemini", "gemini_api_key"),
     # Image credentials are stored separately from chat credentials.
@@ -400,51 +410,34 @@ def _runtime_overrides(values: Any) -> dict[str, Any]:
 
 
 _settings_lock = threading.Lock()
-_settings_cache: Settings | None = None
-_settings_cache_mtime: int | None = None
+_cache: dict[Path, tuple[tuple[int, int, int] | None, Settings]] = {}
 
 
 def get_settings() -> Settings:
-    """Load runtime settings and notice updates made by any FastAPI worker.
-
-    Cached until the runtime config file's mtime changes. If the file cannot be
-    read or decrypted, the error is logged and ``.env`` values are used alone.
-    """
-    global _settings_cache, _settings_cache_mtime
-    try:
-        current_mtime = RUNTIME_CONFIG_PATH.stat().st_mtime_ns
-    except OSError:
-        current_mtime = None
-
+    """Never inherit another site's provider credentials or Chroma path."""
+    site = current()
+    path = runtime_config_path()
     with _settings_lock:
-        if _settings_cache is not None and current_mtime == _settings_cache_mtime:
-            return _settings_cache
-
-        settings = Settings()
-        if RUNTIME_CONFIG_PATH.is_file():
+        metadata = path.stat() if path.exists() else None
+        stamp = (metadata.st_mtime_ns, metadata.st_size, metadata.st_ino) if metadata else None
+        cached = _cache.get(path)
+        if cached and cached[0] == stamp and cached[1].rag_api_key == site.digest:
+            return cached[1]
+        defaults = {field: "" for _, _, field in _RUNTIME_KEY_FIELDS}
+        defaults.update(chroma_path=str(site.root / "chroma"), rag_api_key=site.digest)
+        settings = Settings().model_copy(update=defaults)
+        if stamp is not None:
             try:
-                values = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
-                overrides = _runtime_overrides(values)
-                if overrides:
-                    settings = settings.model_copy(update=overrides)
-            except (OSError, ValueError, TypeError, InvalidToken, RuntimeError):
-                # A bad encryption key should be visible to operators. Keep the
-                # service process alive so health and authentication diagnostics work.
-                logger.exception("Could not load runtime configuration.")
-
-        _settings_cache = settings
-        _settings_cache_mtime = current_mtime
+                values = json.loads(path.read_text(encoding="utf-8"))
+                settings = settings.model_copy(update=_runtime_overrides(values))
+            except (OSError, ValueError, TypeError, RuntimeError):
+                # Keep diagnostics available without falling back to any shared key.
+                logger.error("tenant=%s unreadable runtime configuration", site.name)
+        _cache[path] = (stamp, settings)
         return settings
 
 
 def reload_settings() -> Settings:
-    """Drop this process's cached settings and load them again.
-
-    Used right after writing the runtime config, where an unchanged mtime on a
-    coarse clock would otherwise return the previous values.
-    """
-    global _settings_cache, _settings_cache_mtime
     with _settings_lock:
-        _settings_cache = None
-        _settings_cache_mtime = None
+        _cache.pop(runtime_config_path(), None)
     return get_settings()
